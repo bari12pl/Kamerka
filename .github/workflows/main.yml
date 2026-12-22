@@ -1,0 +1,525 @@
+name: Zbuduj program
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  exe:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Numer wersji
+        id: ver
+        run: |
+          $v = (Select-String -Path kamerka.py -Pattern '^VERSION = "(.+)"').Matches[0].Groups[1].Value
+          "v=$v" >> $env:GITHUB_OUTPUT
+
+      - name: Instalacja bibliotek
+        run: pip install PySide6-Essentials==6.8.3 opencv-python-headless==4.11.0.86 numpy==2.2.6 cv2-enumerate-cameras==1.4.0 pyinstaller==6.14.2 av==19.1.0 sounddevice==0.5.6 selenium
+
+      # Wirtualna kamera: biblioteka softcam (licencja MIT), stala sprawdzona wersja
+      - uses: actions/checkout@v4
+        with:
+          repository: tshino/softcam
+          ref: 35349254167528884873e41c0b7e6b1939c74d26
+          path: softcam
+
+      - name: Poprawki wirtualnej kamery
+        shell: python
+        run: |
+          # Zmiany w bibliotece softcam: stala lista rozdzielczosci, skalowanie, czarny obraz bez nadajnika
+          import re, sys
+          S = 'softcam/src/'
+
+          def plik(nazwa, zmiany):
+              t = open(S + nazwa, encoding='utf-8-sig', newline='').read().replace('\r\n', '\n')
+              for a, b in zmiany:
+                  if a not in t:
+                      sys.exit(f'Brak fragmentu w {nazwa}: {a[:60]!r}')
+                  t = t.replace(a, b)
+              open(S + nazwa, 'w', encoding='utf-8', newline='\r\n').write(t)
+
+          def funkcja(nazwa, poczatek, nowa):
+              t = open(S + nazwa, encoding='utf-8-sig', newline='').read().replace('\r\n', '\n')
+              i = t.find(poczatek)
+              if i < 0:
+                  sys.exit(f'Brak funkcji w {nazwa}: {poczatek!r}')
+              j = t.index('\n}\n', i) + 3
+              open(S + nazwa, 'w', encoding='utf-8', newline='\r\n').write(t[:i] + nowa + t[j:])
+
+          plik('softcam/softcam.cpp', [
+              ('L"DirectShow Softcam"', 'L"Kamerka"'),
+              ('0xaef3b972, 0x5fa5, 0x4647', '0x5c1d8e42, 0x7b3a, 0x4f61')])
+
+          open(S + 'softcamcore/Skala.h', 'w', encoding='utf-8', newline='\r\n').write('''#pragma once
+          #include <algorithm>
+          #include <cmath>
+          #include <cstdint>
+          #include <cstring>
+          #include <vector>
+
+          // Skaluje obraz BGR z przycieciem do proporcji celu; wynik od dolu do gory (DIB).
+          namespace skala {
+
+          struct Os { int n; std::vector<int> start; std::vector<int> waga; };
+
+          inline Os os(int dst, double poczatek, double dlugosc, int src)
+          {
+              double r = dlugosc / dst;
+              double s = (std::max)(1.0, r);
+              Os o;
+              o.n = (int)std::ceil(2 * s) + 1;
+              o.start.resize((std::size_t)dst);
+              o.waga.assign((std::size_t)dst * (std::size_t)o.n, 0);
+              for (int i = 0; i < dst; i++)
+              {
+                  double c = poczatek + (i + 0.5) * r - 0.5;
+                  int a = (int)std::floor(c - s) + 1;
+                  a = (std::max)(0, (std::min)(a, src - o.n));
+                  std::vector<double> w((std::size_t)o.n);
+                  double suma = 0;
+                  for (int k = 0; k < o.n; k++)
+                  {
+                      w[(std::size_t)k] = (std::max)(0.0, 1.0 - std::fabs(a + k - c) / s);
+                      suma += w[(std::size_t)k];
+                  }
+                  int reszta = 256, naj = 0;
+                  int* q = &o.waga[(std::size_t)i * (std::size_t)o.n];
+                  for (int k = 0; k < o.n; k++)
+                  {
+                      q[k] = suma > 0 ? (int)std::lround(256 * w[(std::size_t)k] / suma) : 0;
+                      reszta -= q[k];
+                      if (q[k] > q[naj]) naj = k;
+                  }
+                  q[naj] += reszta;
+                  o.start[(std::size_t)i] = a;
+              }
+              return o;
+          }
+
+          inline void skaluj(const std::uint8_t* src, int sw, int sh, std::uint8_t* dst, int dw, int dh)
+          {
+              if (sw == dw && sh == dh)
+              {
+                  const std::size_t w3 = (std::size_t)dw * 3, kr = (w3 + 3) & ~(std::size_t)3;
+                  for (int y = 0; y < dh; y++)
+                  {
+                      std::memcpy(dst + (std::size_t)(dh - 1 - y) * kr, src + (std::size_t)y * w3, w3);
+                  }
+                  return;
+              }
+              double k = (std::min)((double)sw / dw, (double)sh / dh);
+              double cw = dw * k, ch = dh * k;
+              Os ox = os(dw, (sw - cw) / 2, cw, sw);
+              Os oy = os(dh, (sh - ch) / 2, ch, sh);
+              const std::size_t wiersz = (std::size_t)dw * 3;
+              const std::size_t krok = (wiersz + 3) & ~(std::size_t)3;
+              std::vector<std::uint8_t> tmp(wiersz * (std::size_t)sh);
+              int y0 = oy.start[0];
+              int y1 = (std::min)(sh, oy.start[(std::size_t)dh - 1] + oy.n);
+              for (int y = y0; y < y1; y++)
+              {
+                  const std::uint8_t* s = src + (std::size_t)y * (std::size_t)sw * 3;
+                  std::uint8_t* d = &tmp[(std::size_t)y * wiersz];
+                  for (int x = 0; x < dw; x++)
+                  {
+                      const std::uint8_t* p = s + (std::size_t)ox.start[(std::size_t)x] * 3;
+                      const int* q = &ox.waga[(std::size_t)x * (std::size_t)ox.n];
+                      int b = 128, g = 128, r = 128;
+                      for (int i = 0; i < ox.n; i++, p += 3)
+                      {
+                          b += p[0] * q[i];
+                          g += p[1] * q[i];
+                          r += p[2] * q[i];
+                      }
+                      *d++ = (std::uint8_t)(b >> 8);
+                      *d++ = (std::uint8_t)(g >> 8);
+                      *d++ = (std::uint8_t)(r >> 8);
+                  }
+              }
+              std::vector<int> suma(wiersz);
+              for (int y = 0; y < dh; y++)
+              {
+                  std::fill(suma.begin(), suma.end(), 128);
+                  for (int i = 0; i < oy.n; i++)
+                  {
+                      int q = oy.waga[(std::size_t)y * (std::size_t)oy.n + (std::size_t)i];
+                      if (!q) continue;
+                      const std::uint8_t* p = &tmp[(std::size_t)(oy.start[(std::size_t)y] + i) * wiersz];
+                      int* t = suma.data();
+                      for (std::size_t x = 0; x < wiersz; x++) t[x] += p[x] * q;
+                  }
+                  std::uint8_t* d = dst + (std::size_t)(dh - 1 - y) * krok;
+                  for (std::size_t x = 0; x < wiersz; x++) d[x] = (std::uint8_t)(suma[x] >> 8);
+              }
+          }
+
+          } // namespace skala
+          ''')
+
+          plik('softcamcore/FrameBuffer.h', [
+              ('    bool            waitForNewFrame(',
+               '    bool            copyImage(std::vector<std::uint8_t>& out, int& w, int& h, uint64_t* out_frame_counter);\n'
+               '    bool            waitForNewFrame('),
+              ('#include <cstddef>', '#include <cstddef>\n#include <vector>')])
+          plik('softcamcore/FrameBuffer.cpp', [
+              ('"DirectShow Softcam/', '"Kamerka/'),
+              ('bool FrameBuffer::waitForNewFrame(', '''bool FrameBuffer::copyImage(std::vector<std::uint8_t>& out, int& w, int& h, uint64_t* out_frame_counter)
+          {
+              if (!m_shmem) return false;
+              std::lock_guard<NamedMutex> lock(m_mutex);
+              auto frame = header();
+              w = frame->m_width;
+              h = frame->m_height;
+              out.resize((std::size_t)3 * (std::size_t)w * (std::size_t)h);
+              std::memcpy(out.data(), frame->imageData(), out.size());
+              *out_frame_counter = frame->m_frame_counter;
+              return true;
+          }
+
+          bool FrameBuffer::waitForNewFrame(''')])
+
+          # dostep dla przegladarki takze wtedy, gdy program dziala jako administrator
+          plik('softcamcore/Misc.cpp', [
+              ('#include <windows.h>\n', '#include <windows.h>\n#include <sddl.h>\n'),
+              ('namespace softcam {\n', '''namespace softcam {
+
+          namespace {
+          SECURITY_ATTRIBUTES* dostep()
+          {
+              static SECURITY_ATTRIBUTES sa = []{
+                  SECURITY_ATTRIBUTES a = { sizeof(SECURITY_ATTRIBUTES), nullptr, FALSE };
+                  ConvertStringSecurityDescriptorToSecurityDescriptorA(
+                      "D:(A;;GA;;;IU)(A;;GA;;;SY)(A;;GA;;;BA)S:(ML;;NW;;;LW)",
+                      SDDL_REVISION_1, &a.lpSecurityDescriptor, nullptr);
+                  return a;
+              }();
+              return sa.lpSecurityDescriptor ? &sa : nullptr;
+          }
+          } // namespace
+          '''),
+              ('CreateMutexA(nullptr,', 'CreateMutexA(dostep(),'),
+              ('CreateFileMappingA(INVALID_HANDLE_VALUE, nullptr,', 'CreateFileMappingA(INVALID_HANDLE_VALUE, dostep(),')])
+
+          D = 'softcamcore/DShowSoftcam'
+          plik(D + '.h', [
+              ('    const bool  m_valid;\n    const int   m_width;\n    const int   m_height;\n    const float m_framerate;\n',
+               '    const bool  m_valid;\n    int         m_width;\n    int         m_height;\n    float       m_framerate;\n'),
+              ('    const bool  m_valid;\n    const int   m_width;\n    const int   m_height;\n    uint64_t    m_frame_counter = 0;\n    std::unique_ptr<uint8_t[]>  m_screenshot;\n',
+               '    const bool  m_valid;\n    uint64_t    m_frame_counter = 0;\n    std::vector<std::uint8_t>   m_image;\n'),
+              ('#include <memory>', '#include <memory>\n#include <vector>')])
+          plik(D + '.cpp', [
+              ('#include "DShowSoftcam.h"\n', '#include "DShowSoftcam.h"\n#include "Skala.h"\n'),
+              ('} //namespace\n\nnamespace softcam {\n', '''struct Format { int w, h; float fps; };
+          const Format FORMATY[] = {
+              {1920, 1080, 30.0f}, {1280, 720, 30.0f}, {960, 540, 30.0f}, {640, 360, 30.0f}, {640, 480, 30.0f},
+              {1920, 1080, 60.0f}, {1280, 720, 60.0f}, {960, 540, 60.0f}, {640, 360, 60.0f}, {640, 480, 60.0f},
+          };
+          const int ILE_FORMATOW = (int)(sizeof(FORMATY) / sizeof(FORMATY[0]));
+
+          } //namespace
+
+          namespace softcam {
+          '''),
+              ('    m_valid(m_frame_buffer ? true : false),\n    m_width(m_frame_buffer.width()),\n    m_height(m_frame_buffer.height()),\n    m_framerate(m_frame_buffer.framerate())\n',
+               '    m_valid(true),\n    m_width(FORMATY[0].w),\n    m_height(FORMATY[0].h),\n    m_framerate(FORMATY[0].fps)\n'),
+              ('''        if (pFormat->bmiHeader.biWidth != m_width ||
+                      pFormat->bmiHeader.biHeight != m_height)
+                  {
+          ''', '''        bool znany = false;
+                  for (const auto& f : FORMATY)
+                  {
+                      znany = znany || (f.w == pFormat->bmiHeader.biWidth && f.h == pFormat->bmiHeader.biHeight);
+                  }
+                  const bool zmiana = pFormat->bmiHeader.biWidth != m_width || pFormat->bmiHeader.biHeight != m_height;
+                  if (!znany || (zmiana && GetPin(0)->IsConnected()))
+                  {
+          '''),
+              ('''            LOG("-> E_FAIL (invalid color format)\\n");
+                      return E_FAIL;
+                  }
+          ''', '''            LOG("-> E_FAIL (invalid color format)\\n");
+                      return E_FAIL;
+                  }
+                  if (!GetPin(0)->IsConnected())
+                  {
+                      m_width = pFormat->bmiHeader.biWidth;
+                      m_height = pFormat->bmiHeader.biHeight;
+                      if (pFormat->AvgTimePerFrame > 0)
+                      {
+                          const float fps = 10000000.0f / (float)pFormat->AvgTimePerFrame;
+                          m_framerate = (std::min)((std::max)(fps, 1.0f), 60.0f);
+                      }
+                  }
+          '''),
+              ('*out_count = 1;', '*out_count = ILE_FORMATOW;'),
+              ('''    if (index >= 1)
+              {
+                  LOG("-> S_FALSE (invalid index)\\n");
+                  return S_FALSE;
+              }
+              AM_MEDIA_TYPE *mt = makeMediaType(m_width, m_height, m_framerate);
+          ''', '''    if (index < 0)
+              {
+                  return E_INVALIDARG;
+              }
+              if (index >= ILE_FORMATOW)
+              {
+                  LOG("-> S_FALSE (invalid index)\\n");
+                  return S_FALSE;
+              }
+              const int cw = FORMATY[index].w, ch = FORMATY[index].h;
+              AM_MEDIA_TYPE *mt = makeMediaType(cw, ch, FORMATY[index].fps);
+          '''),
+              ('SIZE{m_width, m_height}', 'SIZE{cw, ch}'),
+              ('''            fb.active() &&
+                      fb.width() == m_width &&
+                      fb.height() == m_height)''', '''            fb.active())'''),
+              ('    m_valid(pParent->valid()),\n    m_width(pParent->width()),\n    m_height(pParent->height())\n',
+               '    m_valid(pParent->valid())\n')])
+          funkcja(D + '.cpp', 'HRESULT SoftcamStream::FillBuffer(', '''HRESULT SoftcamStream::FillBuffer(IMediaSample *pms)
+          {
+              CheckPointer(pms,E_POINTER);
+
+              BYTE *pData = nullptr;
+              HRESULT hr = pms->GetPointer(&pData);
+              if (FAILED(hr)) return hr;
+              const long lDataLen = pms->GetSize();
+              ZeroMemory(pData, (std::size_t)lDataLen);
+
+              const VIDEOINFO *pvi = (const VIDEOINFO *)m_mt.Format();
+              const int w = pvi->bmiHeader.biWidth;
+              const int h = pvi->bmiHeader.biHeight;
+              const std::size_t size = calcDIBSize(w, h);
+
+              // Bez nadajnika obraz zostaje czarny, nigdy nie pokazujemy ostatniej klatki.
+              if (auto fb = getParent()->getFrameBuffer())
+              {
+                  const bool active = fb->waitForNewFrame(m_frame_counter);
+                  int sw = 0, sh = 0;
+                  if (!active)
+                  {
+                      getParent()->releaseFrameBuffer();
+                      m_frame_counter = 0;
+                  }
+                  else if ((std::size_t)lDataLen >= size &&
+                           fb->copyImage(m_image, sw, sh, &m_frame_counter))
+                  {
+                      skala::skaluj(m_image.data(), sw, sh, pData, w, h);
+                  }
+              }
+              else
+              {
+                  m_frame_counter = 0;
+                  Timer::sleep(0.050f);
+              }
+              pms->SetActualDataLength((long)(std::min)(size, (std::size_t)lDataLen));
+
+              {
+                  CAutoLock lock(&m_critsec);
+                  CRefTime start = m_sample_time;
+                  m_sample_time += (LONG)m_interval_time_msec;
+                  pms->SetTime((REFERENCE_TIME*)&start,(REFERENCE_TIME*)&m_sample_time);
+              }
+              pms->SetSyncPoint(TRUE);
+              return NOERROR;
+          }
+          ''')
+
+          # biblioteka bez dodatkowych plikow Windows (statyczne biblioteki C++)
+          plik('softcam/softcam.vcxproj', [('msvcrt.lib;', '')])
+          for p in ('softcam/softcam.vcxproj', 'softcamcore/softcamcore.vcxproj', 'baseclasses/BaseClasses.vcxproj'):
+              t = open(S + p, encoding='utf-8-sig', newline='').read()
+              t, n = re.subn(r'(<PreprocessorDefinitions>[^<]*;NDEBUG;[^<]*</PreprocessorDefinitions>)',
+                             r'\1<RuntimeLibrary>MultiThreaded</RuntimeLibrary>', t)
+              if not n:
+                  sys.exit('Brak ustawien Release w ' + p)
+              open(S + p, 'w', encoding='utf-8', newline='').write(t)
+          print('Poprawki naniesione')
+
+      - uses: microsoft/setup-msbuild@v2
+
+      - name: Budowanie wirtualnej kamery
+        run: |
+          msbuild softcam\src\softcam\softcam.vcxproj /m /p:Configuration=Release /p:Platform=x64 "/p:SolutionDir=$pwd\softcam\"
+          if ($LASTEXITCODE) { exit 1 }
+          Copy-Item softcam\dist\bin\x64\softcam.dll kamera64.dll
+
+      - name: Budowanie programu
+        run: |
+          python kamerka.py --ikona ikona.ico
+          $sp = python -c "import cv2_enumerate_cameras as c, os; print(os.path.dirname(os.path.dirname(c.__file__)))"
+          pyinstaller --noconfirm --onedir --windowed --name Kamerka --icon ikona.ico `
+            --hidden-import cv2_enumerate_cameras._windows_backend `
+            --add-binary "$sp\cv2_enumerate_cameras.libs\*;cv2_enumerate_cameras.libs" `
+            --collect-all av --add-binary "$sp\av.libs\*;av.libs" `
+            --collect-all _sounddevice_data --hidden-import sounddevice kamerka.py
+          if ($LASTEXITCODE) { exit 1 }
+          Copy-Item kamera64.dll dist\Kamerka\
+          Copy-Item softcam\LICENSE dist\Kamerka\licencja_softcam.txt
+
+      - name: Rejestracja kamery i test gotowego programu
+        run: |
+          $dll = "$pwd\dist\Kamerka\kamera64.dll"
+          Start-Process regsvr32 -ArgumentList "/s `"$dll`"" -Wait
+          $p = Start-Process "$pwd\dist\Kamerka\Kamerka.exe" -ArgumentList "--test `"$pwd\wynik.txt`"" -PassThru
+          if (-not $p.WaitForExit(150000)) { $p.Kill() }
+          if (-not (Test-Path wynik.txt)) { Set-Content wynik.txt 'Test wirtualnej kamery: NIEUDANY (brak odpowiedzi)' -Encoding utf8 }
+          exit 0
+
+      - name: Test w prawdziwej przegladarce
+        continue-on-error: true
+        timeout-minutes: 4
+        shell: python
+        run: |
+          # Prawdziwy Chrome otwiera Kamerke PRZED nadajnikiem i ma dostac obraz bez odswiezania
+          import http.server, os, subprocess, sys, threading, time
+          wynik = 'NIEUDANY'
+          opis = ''
+          drv = nad = None
+          try:
+              from selenium import webdriver
+              class H(http.server.BaseHTTPRequestHandler):
+                  def log_message(self, *a): pass
+                  def do_GET(self):
+                      self.send_response(200)
+                      self.send_header('Content-Type', 'text/html')
+                      self.end_headers()
+                      self.wfile.write(b'<video id=v autoplay muted playsinline></video><canvas id=c></canvas>')
+              srv = http.server.ThreadingHTTPServer(('127.0.0.1', 8123), H)
+              threading.Thread(target=srv.serve_forever, daemon=True).start()
+              o = webdriver.ChromeOptions()
+              for a in ['--headless=new', '--use-fake-ui-for-media-stream'] + sys.argv[1:]:
+                  o.add_argument(a)
+              drv = webdriver.Chrome(options=o)
+              drv.set_script_timeout(30)
+              drv.get('http://localhost:8123/')
+              r = drv.execute_async_script('''
+                const done = arguments[arguments.length - 1], nazwa = arguments[0];
+                (async () => {
+                  const p = await navigator.mediaDevices.getUserMedia({video: true});
+                  const all = (await navigator.mediaDevices.enumerateDevices()).filter(d => d.kind == 'videoinput');
+                  p.getTracks().forEach(t => t.stop());
+                  const d = all.find(d => d.label.startsWith(nazwa));
+                  if (!d) return 'nie ma kamery na liscie: ' + all.map(d => d.label).join(', ');
+                  window.s = await navigator.mediaDevices.getUserMedia({video:
+                    {deviceId: {exact: d.deviceId}, width: {exact: 640}, height: {exact: 480}}});
+                  v.srcObject = window.s; await v.play();
+                  return 'ok';
+                })().then(done, e => done(e.name + ': ' + e.message));''', os.environ.get('NAZWA', 'Kamerka'))
+              opis = 'otwarcie przed startem: ' + r
+              if r == 'ok':
+                  nad = subprocess.Popen([os.path.abspath('dist/Kamerka/Kamerka.exe'), '--nadaj', '15'])
+                  end = time.time() + 14
+                  while time.time() < end:
+                      w = drv.execute_script('''
+                        c.width = v.videoWidth; c.height = v.videoHeight; const g = c.getContext('2d');
+                        g.drawImage(v, 0, 0); const q = x => Array.from(g.getImageData(x, c.height / 2, 1, 1).data).slice(0, 3);
+                        return [c.width, c.height, q(c.width / 4), q(c.width * 3 / 4)];''')
+                      l, p = w[2], w[3]
+                      if l[2] > 150 and l[0] < 90 and p[0] > 150 and p[2] < 90:
+                          wynik = 'OK'
+                          break
+                      time.sleep(0.3)
+                  opis += f', obraz {w}'
+          except Exception as e:
+              opis += f' {type(e).__name__}: {str(e)[:200]}'
+          finally:
+              for x in (drv.quit if drv else None, nad.kill if nad else None):
+                  try:
+                      x and x()
+                  except Exception:
+                      pass
+          t = f'\nTest w Chrome: {wynik} ({opis})\n'
+          open('wynik.txt', 'a', encoding='utf-8').write(t)
+
+      - name: Wynik testow
+        id: test
+        run: |
+          $dll = "$pwd\dist\Kamerka\kamera64.dll"
+          Start-Process regsvr32 -ArgumentList "/u /s `"$dll`"" -Wait
+          Get-Content wynik.txt -Encoding utf8
+          "opis<<KONIEC" >> $env:GITHUB_OUTPUT
+          Get-Content wynik.txt -Encoding utf8 >> $env:GITHUB_OUTPUT
+          "KONIEC" >> $env:GITHUB_OUTPUT
+          exit 0
+
+      - name: Budowanie instalatora
+        run: |
+          $iss = @'
+          [Setup]
+          AppId={{B0B6E1F4-52C7-4A7B-9C0E-3D1B7A6F2E58}
+          AppName=Kamerka
+          AppVersion=WERSJA
+          DefaultDirName={autopf}\Kamerka
+          DisableProgramGroupPage=yes
+          PrivilegesRequired=admin
+          OutputDir=Output
+          OutputBaseFilename=Kamerka_Instalator
+          SetupIconFile=ikona.ico
+          UninstallDisplayIcon={app}\Kamerka.exe
+          Compression=lzma2/max
+          SolidCompression=yes
+          WizardStyle=modern
+          ArchitecturesAllowed=x64compatible
+          ArchitecturesInstallIn64BitMode=x64compatible
+          CloseApplications=yes
+
+          [Languages]
+          Name: "polish"; MessagesFile: "compiler:Languages\Polish.isl"
+
+          [Tasks]
+          Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"
+
+          [InstallDelete]
+          Type: filesandordirs; Name: "{app}\_internal"
+
+          [Files]
+          Source: "dist\Kamerka\*"; DestDir: "{app}"; Excludes: "kamera64.dll"; Flags: ignoreversion recursesubdirs createallsubdirs
+          Source: "dist\Kamerka\kamera64.dll"; DestDir: "{app}"; Flags: ignoreversion regserver 64bit restartreplace uninsrestartdelete; Check: NowaKamera
+
+          [Registry]
+          Root: HKLM; Subkey: "Software\Kamerka"; ValueType: string; ValueName: "Dll"; ValueData: "2"; Flags: uninsdeletekey
+
+          [Icons]
+          Name: "{autoprograms}\Kamerka"; Filename: "{app}\Kamerka.exe"
+          Name: "{autodesktop}\Kamerka"; Filename: "{app}\Kamerka.exe"; Tasks: desktopicon
+
+          [Run]
+          Filename: "{app}\Kamerka.exe"; Description: "Uruchom program Kamerka"; Flags: nowait postinstall skipifsilent
+
+          [Code]
+          // Plik kamery bywa zajety przez przegladarke, wiec podmieniamy go tylko wtedy, gdy sie zmienil
+          function NowaKamera: Boolean;
+          var
+            v: String;
+          begin
+            Result := not (RegQueryStringValue(HKLM, 'Software\Kamerka', 'Dll', v) and (v = '2')
+              and FileExists(ExpandConstant('{app}\kamera64.dll')));
+          end;
+          '@
+          $iss.Replace('WERSJA', '${{ steps.ver.outputs.v }}') | Set-Content setup.iss -Encoding utf8BOM
+          choco install innosetup -y --no-progress
+          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" setup.iss
+          if ($LASTEXITCODE) { exit 1 }
+
+      - name: Publikacja do pobrania
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v${{ steps.ver.outputs.v }}
+          name: Kamerka ${{ steps.ver.outputs.v }}
+          body: ${{ steps.test.outputs.opis }}
+          files: Output/Kamerka_Instalator.exe
