@@ -4,6 +4,7 @@ import base64
 import collections
 import ctypes
 import hashlib
+import html
 import json
 import os
 import queue
@@ -21,7 +22,7 @@ os.environ.setdefault("OPENCV_FFMPEG_CAPTURE_OPTIONS", "rtsp_transport;tcp|fflag
 import cv2
 import numpy as np
 
-VERSION = "1.3"
+VERSION = "1.5"
 REPO = "bari12pl/Kamerka"
 APP = "Kamerka"
 CAM_NAME = "Kamerka"          # tak nazywa sie kamera widoczna w przegladarce
@@ -39,9 +40,19 @@ DEFAULTS = {
     "brightness": 0, "contrast": 0, "saturation": 0,
     "break_text": "Zaraz wracam",
     "mic": "default", "mic_muted": "",
-    "bitrate": 0, "audio_delay": 0,
+    "bitrate": 0, "audio_delay": 0, "encoder": "auto",
     "platforms": [],
 }
+
+
+def force_exit(code=0):
+    """Konczy proces od razu. Zwykle wyjscie potrafi zawisnac na sterowniku kamery."""
+    if WINDOWS:
+        k = ctypes.WinDLL("kernel32")
+        k.GetCurrentProcess.restype = ctypes.c_void_p
+        k.TerminateProcess.argtypes = [ctypes.c_void_p, ctypes.c_uint]
+        k.TerminateProcess(k.GetCurrentProcess(), code)
+    os._exit(code)
 
 
 # ------------------------------------------------------------ ustawienia
@@ -721,10 +732,14 @@ class _Nowhere:
         return len(b)
 
 
+# Profil "baseline" z definicji nie ma ramek B, na ktore skarza sie niektore portale
 ENCODERS = [
-    ("h264_nvenc", {"preset": "p4", "tune": "ll", "rc": "cbr", "zerolatency": "1", "forced-idr": "1"}, "NVIDIA"),
-    ("h264_amf", {"usage": "lowlatency", "quality": "balanced", "rc": "cbr", "forced_idr": "1"}, "AMD"),
-    ("h264_qsv", {"preset": "faster", "async_depth": "1", "forced_idr": "1"}, "Intel"),
+    ("h264_nvenc", {"preset": "p4", "tune": "ll", "rc": "cbr", "zerolatency": "1", "forced-idr": "1",
+                    "profile": "baseline"}, "NVIDIA"),
+    ("h264_amf", {"usage": "lowlatency", "quality": "balanced", "rc": "cbr", "forced_idr": "1",
+                  "profile": "constrained_baseline"}, "AMD"),
+    ("h264_qsv", {"preset": "faster", "async_depth": "1", "forced_idr": "1",
+                  "profile": "baseline"}, "Intel"),
     ("libx264", {"preset": "veryfast", "tune": "zerolatency", "forced-idr": "1",
                  "x264-params": "nal-hrd=cbr:force-cfr=1"}, "procesor"),
 ]
@@ -785,9 +800,9 @@ class Streamer(threading.Thread):
                 c.time_base = Fraction(1, self.fps)
                 c.gop_size, c.max_b_frames = self.fps * 2, 0
                 c.bit_rate = self.bitrate * 1000
-                c.options = dict(opts, maxrate=f"{self.bitrate}k", bufsize=f"{self.bitrate}k",
+                c.options = dict({"profile": "main"}, **opts, maxrate=f"{self.bitrate}k", bufsize=f"{self.bitrate}k",
                                  color_primaries="bt709", color_trc="bt709", colorspace="bt709",
-                                 color_range="tv", profile="main")
+                                 color_range="tv")
                 a = box.add_stream("aac", rate=48000)
                 a.codec_context.layout = "stereo"
                 a.codec_context.bit_rate = 128000
@@ -819,7 +834,8 @@ class Streamer(threading.Thread):
         for p in packets:
             if p.pts is None:
                 continue
-            item = (kind, bytes(p), p.pts, p.dts if p.dts is not None else p.pts, p.time_base,
+            # obraz bez ramek B: czas wyswietlenia i dekodowania musi byc ten sam
+            item = (kind, bytes(p), p.pts, p.pts if kind == 0 or p.dts is None else p.dts, p.time_base,
                     bool(p.is_keyframe))
             for t in list(self.targets.values()):
                 t.push(item)
@@ -1080,10 +1096,10 @@ def self_test(out_file, dll=None):
 if "--test" in sys.argv:
     _i = sys.argv.index("--test")
     _code = self_test(sys.argv[_i + 1], sys.argv[_i + 2] if len(sys.argv) > _i + 2 else None)
-    os._exit(_code)
+    force_exit(_code)
 
 if "--nadaj" in sys.argv:
-    os._exit(send_test(float(sys.argv[sys.argv.index("--nadaj") + 1])))
+    force_exit(send_test(float(sys.argv[sys.argv.index("--nadaj") + 1])))
 
 from PySide6.QtCore import QEvent, QLockFile, QPointF, QRectF, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import (QColor, QFont, QGuiApplication, QIcon, QImage, QPainter, QPainterPath,
@@ -1630,6 +1646,12 @@ class Window(QMainWindow):
         self.rate_box.setCurrentIndex(max(0, self.rate_box.findData(self.s["bitrate"])))
         self.rate_box.activated.connect(self.rate_changed)
         l.addWidget(self.rate_box)
+        self.enc_box = QComboBox()
+        self.enc_box.addItem("Obraz koduje karta graficzna", "auto")
+        self.enc_box.addItem("Obraz koduje procesor", "cpu")
+        self.enc_box.setCurrentIndex(1 if self.s["encoder"] == "cpu" else 0)
+        self.enc_box.activated.connect(self.encoder_changed)
+        l.addWidget(self.enc_box)
         self.rate_hint = QLabel()
         self.rate_hint.setObjectName("hint")
         self.rate_hint.setWordWrap(True)
@@ -1772,7 +1794,8 @@ class Window(QMainWindow):
     def start_stream(self):
         o = self.out
         self.streamer = Streamer(o.w, o.h, o.fps, self.bitrate(), self.audio,
-                                 lambda: o.paused or not o.live, self.s["audio_delay"])
+                                 lambda: o.paused or not o.live, self.s["audio_delay"],
+                                 ENCODERS[-1:] if self.s["encoder"] == "cpu" else None)
         for p in self.direct_now():
             self.add_target(p)
         self.streamer.start()
@@ -1921,6 +1944,10 @@ class Window(QMainWindow):
         self.show_rate()
         save_settings(self.s)
 
+    def encoder_changed(self):
+        self.s["encoder"] = self.enc_box.currentData()
+        save_settings(self.s)
+
     def show_rate(self):
         n = len(self.direct_now())
         mb = f"{self.bitrate() / 1000:.1f}".replace(".", ",")
@@ -2054,8 +2081,11 @@ class Window(QMainWindow):
 
     def toggle_live(self):
         if self.out.live:
-            if self.ask("Zakończyć?", "Transmisje wysyłane z programu się skończą. "
-                        "W przeglądarce zakończ je na portalach.", "Zakończ"):
+            web = ", ".join(p["name"] for p in self.s["platforms"] if p["on"] and not is_direct(p))
+            text = "Transmisje wysyłane z programu się skończą."
+            if web:
+                text += f"<br><br><b>{html.escape(web)}</b> nadaje osobno, z przeglądarki. Zakończ to na stronie."
+            if self.ask("Zakończyć?", text, "Zakończ"):
                 self.out.live = False
                 self.stop_stream()
                 self.b_pause.setChecked(False)
@@ -2113,7 +2143,7 @@ class Window(QMainWindow):
             self.b_start.setText("STOP" if live else "START")
             self.b_start.style().unpolish(self.b_start)
             self.b_start.style().polish(self.b_start)
-            for x in (self.res_box, self.fps_box, self.rate_box, self.delay):
+            for x in (self.res_box, self.fps_box, self.rate_box, self.enc_box, self.delay):
                 x.setEnabled(not live)
             self.fmt_hint.setVisible(live)
         self.level.set(self.audio.level if self.audio and not (o.paused and live) else 0)
@@ -2193,6 +2223,10 @@ class Window(QMainWindow):
             e.ignore()
             return
         self.timer.stop()
+        self.hide()
+        guard = threading.Timer(8, force_exit)      # gdyby cos sie zawiesilo przy zamykaniu
+        guard.daemon = True
+        guard.start()
         self.restore_mic()
         self.stop_stream()
         end = time.monotonic() + 3
@@ -2208,7 +2242,9 @@ class Window(QMainWindow):
         self.out.stop_flag.set()
         if self.capture:
             self.capture.stop()
-        self.out.join(4)
+        self.out.join(2)
+        if self.capture:
+            self.capture.join(2)         # oddaj aparat innym programom
         keep_awake(False)
         e.accept()
 
@@ -2255,7 +2291,7 @@ def main():
     w.show()
     code = app.exec()
     lock.unlock()
-    os._exit(code)      # nie czekaj na sterownik kamery, ktory sie zawiesil
+    force_exit(code)
 
 
 if __name__ == "__main__":
