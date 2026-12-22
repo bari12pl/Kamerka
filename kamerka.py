@@ -21,7 +21,7 @@ os.environ.setdefault("OPENCV_FFMPEG_CAPTURE_OPTIONS", "rtsp_transport;tcp|fflag
 import cv2
 import numpy as np
 
-VERSION = "1.2"
+VERSION = "1.3"
 REPO = "bari12pl/Kamerka"
 APP = "Kamerka"
 CAM_NAME = "Kamerka"          # tak nazywa sie kamera widoczna w przegladarce
@@ -787,11 +787,13 @@ class Streamer(threading.Thread):
                 c.bit_rate = self.bitrate * 1000
                 c.options = dict(opts, maxrate=f"{self.bitrate}k", bufsize=f"{self.bitrate}k",
                                  color_primaries="bt709", color_trc="bt709", colorspace="bt709",
-                                 color_range="tv")
+                                 color_range="tv", profile="main")
                 a = box.add_stream("aac", rate=48000)
                 a.codec_context.layout = "stereo"
-                a.codec_context.bit_rate = 160000
+                a.codec_context.bit_rate = 128000
                 box.start_encoding()
+                if not c.extradata:      # bez naglowka portal nie odczyta obrazu
+                    raise OSError("brak nagłówka")
                 self.box, self.v, self.a = box, v, a
                 self.label = label
                 self.encode_video(np.zeros((self.h, self.w, 3), np.uint8), 0, probe=True)
@@ -1174,6 +1176,11 @@ class Switch(QCheckBox):
             p.drawRoundedRect(r.adjusted(-2, -2, 1, 2), 12, 12)
 
 
+def checked(value):
+    """Stan przelacznika; rozne wersje biblioteki podaja go jako liczbe albo jako nazwe."""
+    return value in (2, Qt.Checked)
+
+
 class PlatformDelegate(QStyledItemDelegate):
     def sizeHint(self, _o, _i):
         return QSize(100, 64)
@@ -1189,7 +1196,7 @@ class PlatformDelegate(QStyledItemDelegate):
         p.setPen(QPen(QColor("#6d6c69" if sel else "#222428"), 1))
         p.setBrush(QColor("#222428"))
         p.drawRoundedRect(r.adjusted(.5, .5, -.5, -.5), 11, 11)
-        on = idx.data(Qt.CheckStateRole) in (2, Qt.Checked)
+        on = checked(idx.data(Qt.CheckStateRole))
         tw = int(r.width() - 82)
         f = QFont(o.font)
         f.setPixelSize(14)
@@ -1214,8 +1221,8 @@ class PlatformDelegate(QStyledItemDelegate):
             self.switch(o.rect).adjusted(-10, -14, 10, 14).contains(e.position())
         key = e.type() == QEvent.KeyPress and e.key() == Qt.Key_Space
         if hit or key:
-            on = idx.data(Qt.CheckStateRole) in (2, Qt.Checked)
-            return model.setData(idx, Qt.Unchecked if on else Qt.Checked, Qt.CheckStateRole)
+            on = checked(idx.data(Qt.CheckStateRole))
+            return model.setData(idx, 0 if on else 2, Qt.CheckStateRole)
         return e.type() == QEvent.MouseButtonDblClick and \
             self.switch(o.rect).adjusted(-10, -14, 10, 14).contains(e.position())
 
@@ -1309,7 +1316,9 @@ class PlatformDialog(QDialog):
         h.setObjectName("head")
         f.addRow(h)
         t = QLabel("Dane są na portalu, w ustawieniach transmisji przy „OBS” albo „zewnętrzny program”. "
-                   "Jeśli portal ich nie ma, zostaw puste pola i nadawaj w przeglądarce.")
+                   "Jeśli portal ich nie ma, zostaw puste pola i nadawaj w przeglądarce. "
+                   "Użytkownika i hasło wpisz tylko wtedy, gdy portal pokazuje je obok klucza. "
+                   "Nie wpisuj tu logowania do swojego konta.")
         t.setObjectName("hint")
         t.setWordWrap(True)
         f.addRow(t)
@@ -1317,9 +1326,9 @@ class PlatformDialog(QDialog):
         self.server.setPlaceholderText("rtmp://…")
         self.key = self.secret(unprotect(p["key"]))
         self.user = QLineEdit(unprotect(p["user"]))
-        self.user.setPlaceholderText("tylko jeśli portal go podaje")
+        self.user.setPlaceholderText("zwykle puste")
         self.password = self.secret(unprotect(p["password"]))
-        self.password.setPlaceholderText("tylko jeśli portal je podaje")
+        self.password.setPlaceholderText("zwykle puste")
         f.addRow("Serwer", self.server)
         f.addRow("Klucz", self.key)
         f.addRow("Użytkownik", self.user)
@@ -1917,7 +1926,7 @@ class Window(QMainWindow):
         mb = f"{self.bitrate() / 1000:.1f}".replace(".", ",")
         text = f"Wysyłanie {mb} Mb/s na każdą platformę."
         if n > 1:
-            need = f"{n * (self.bitrate() + 160) * 1.25 / 1000:.0f}"
+            need = f"{n * (self.bitrate() + 128) * 1.25 / 1000:.0f}"
             text += f" Na {n} naraz potrzebujesz około {need} Mb/s uploadu."
         self.rate_hint.setText(text)
 
@@ -1982,7 +1991,7 @@ class Window(QMainWindow):
         self.b_open.setEnabled(n > 0)
 
     def platform_checked(self, it):
-        p, on = self.s["platforms"][self.plist.row(it)], it.checkState() == Qt.Checked
+        p, on = self.s["platforms"][self.plist.row(it)], checked(it.data(Qt.CheckStateRole))
         if p["on"] == on:                # zmienil sie tylko napis stanu
             return
         p["on"] = on
@@ -2170,7 +2179,7 @@ class Window(QMainWindow):
         elif o.receiving:
             msg = cam + "Przeglądarka jest połączona."
         else:
-            msg = "Żadna przeglądarka nie jest połączona. Na portalu wybierz kamerę „Kamerka”."
+            msg = "Żadna zaznaczona platforma nie ma serwera i klucza, więc program nigdzie nie nadaje."
         if self.status.text() != msg:
             self.status.setText(msg)
         self.view.update()
